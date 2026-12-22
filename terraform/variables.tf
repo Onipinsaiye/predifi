@@ -184,3 +184,17 @@ variable "monitoring_allowed_cidrs" {
   description = "CIDRs allowed to reach Grafana/Prometheus UI (prefer VPN/bastion)."
   default     = []
 }
+
+# ── Cost Governance ──────────────────────────────────────────────────────────
+
+variable "cost_budget_limit_usd" {
+  type        = string
+  description = "Monthly AWS cost budget limit in USD."
+  default     = "500"
+}
+
+variable "cost_alert_emails" {
+  type        = list(string)
+  description = "Email addresses for cloud cost budget and anomaly alerts."
+  default     = ["ops@predifi.example"]
+}

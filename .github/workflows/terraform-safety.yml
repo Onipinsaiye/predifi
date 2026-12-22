@@ -43,6 +43,9 @@ jobs:
       - name: Check formatting
         run: terraform fmt -check -recursive terraform
 
+      - name: Run Terraform module contract tests
+        run: node scripts/test-terraform-contracts.mjs
+
       - name: Drift detection must stay read-only
         shell: bash
         run: |
