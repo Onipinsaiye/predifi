@@ -1,6 +1,12 @@
 name: Publish Contract Descriptors
 
 on:
+  pull_request:
+    paths:
+      - "contract/**"
+      - "scripts/validate-compatibility-snapshot.mjs"
+      - "tests/validate-compatibility-snapshot.test.mjs"
+      - ".github/workflows/contract-descriptors.yml"
   release:
     types: [published]
   workflow_dispatch:
@@ -137,6 +143,7 @@ jobs:
     needs: build-descriptors
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     permissions:
       id-token: write
       attestations: write
@@ -152,3 +159,59 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: descriptors/*.json
+
+  compatibility-check:
+    name: Check Contract Descriptor Compatibility
+    needs: build-descriptors
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+
+      - name: Download current descriptors
+        uses: actions/download-artifact@v4
+        with:
+          name: contract-descriptors-${{ github.sha }}
+          path: current-descriptors
+
+      - name: Download latest release descriptors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p previous-descriptors
+          gh release download latest \
+            --pattern '*-descriptor.json' \
+            --dir previous-descriptors
+
+      - name: Write pull request migration notes
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+        run: printf '%s' "$PR_BODY" > pr-body.txt
+
+      - name: Unit-test compatibility snapshot validator
+        run: node --test tests/validate-compatibility-snapshot.test.mjs
+
+      - name: Generate contract compatibility snapshot
+        run: |
+          node scripts/validate-compatibility-snapshot.mjs \
+            --contract-from-dir previous-descriptors \
+            --contract-to-dir current-descriptors \
+            --migration-notes pr-body.txt \
+            --out contract-compatibility-snapshot.json
+
+      - name: Upload contract compatibility snapshot
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: contract-compatibility-snapshot
+          path: contract-compatibility-snapshot.json
+          if-no-files-found: error
+          retention-days: 30
