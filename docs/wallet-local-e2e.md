@@ -103,6 +103,29 @@ or printed. Repeated runs create fresh accounts and contracts; the E2E Compose
 volume can remain in place. Port 8000 must be free, so stop any other local
 Stellar service before starting the test.
 
+The shared setup lives in
+[`integration-fixture.mjs`](../e2e/wallet/integration-fixture.mjs) and exports
+`createSorobanFixture` for other wallet integration tests. It uses only the
+two closed network profiles above, verifies the RPC passphrase before funding,
+builds the named project WASM artifacts, and returns their SHA-256 digests with
+the fixture. Each call creates fresh contract instances and ephemeral funded
+identities; the fresh core contract must start at pool `0` with zero stakes on
+both outcomes. The disposable Stellar CLI configuration is removed in the
+runner's `finally` block. Resetting fixture state means creating a new contract
+instance, not deleting or mutating the shared project volume.
+
+To check repeatability, run the local fixture twice:
+
+```bash
+npm --prefix e2e/wallet run test:local
+npm --prefix e2e/wallet run test:local
+```
+
+Both runs must assert the same empty initial market state before proceeding.
+Their ephemeral account addresses, artifact hashes when toolchains differ, and
+submitted transaction hashes are evidence for each run and are not expected to
+be identical.
+
 The scripted flow checks:
 
 1. A rejected signer callback prevents submission and leaves pool stakes at zero.
