@@ -42,6 +42,57 @@ opaque `next_cursor` and returns all prediction rows.
 not-found responses, rate limits (including `Retry-After`), other API errors,
 server errors, and invalid repeated pagination cursors.
 
+## Typed subscriptions
+
+Use `subscribe` for reconnecting WebSocket delivery. The subscription resumes
+from the highest cursor it delivered, suppresses duplicate cursors, and keeps
+at most `buffer_capacity` messages waiting for the caller.
+
+```rust,no_run
+use futures_util::StreamExt;
+use predifi_client::{
+    PredifiClient, Subscription, SubscriptionMessage, SubscriptionOptions,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct PredictionPlaced {
+    cursor: u64,
+    pool_id: u64,
+    user_address: String,
+    outcome: i32,
+    amount: i64,
+}
+
+# async fn example() -> Result<(), predifi_client::ClientError> {
+let client = PredifiClient::new("http://localhost:3000")?;
+let mut subscription: Subscription<PredictionPlaced> = client.subscribe(
+    SubscriptionOptions {
+        address: Some("G...wallet-address".to_owned()),
+        authorization_token: Some("access-token".to_owned()),
+        buffer_capacity: 128,
+        ..SubscriptionOptions::default()
+    },
+);
+
+while let Some(message) = subscription.next().await {
+    match message? {
+        SubscriptionMessage::Event(event) => {
+            println!("cursor {}: {:?}", event.cursor, event.payload);
+        }
+        SubscriptionMessage::Gap(gap) => {
+            println!("subscription gap: {:?}", gap);
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+Call `subscription.close()` to cancel the background task immediately. A
+subscription emits `ClientError::WebSocket` for connection failures and
+`ClientError::SubscriptionDecode` for malformed frames.
+
 ## Validation
 
 Run the client tests against their in-process local HTTP backend:

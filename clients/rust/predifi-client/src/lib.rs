@@ -4,11 +4,28 @@
 //! keys. Provide an API base URL (for example `http://localhost:3000`) and use
 //! the typed query methods to read public market and portfolio data.
 
+use futures_util::{SinkExt, Stream, StreamExt};
 use reqwest::{header::RETRY_AFTER, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, fmt, str::FromStr, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    pin::Pin,
+    str::FromStr,
+    task::{Context, Poll},
+    time::Duration,
+};
 use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{header::AUTHORIZATION, HeaderValue},
+        Message,
+    },
+};
 use url::Url;
 
 const API_PREFIX: &str = "api/v1/";
@@ -90,6 +107,108 @@ pub struct PredifiClient {
     base_url: Url,
 }
 
+/// Configuration for a typed WebSocket subscription.
+#[derive(Debug, Clone)]
+pub struct SubscriptionOptions {
+    /// Optional wallet address filter.
+    pub address: Option<String>,
+    /// Optional market filter.
+    pub pool_id: Option<u64>,
+    /// Resume after this cursor. A later reconnect automatically resumes
+    /// from the highest cursor delivered by the subscription.
+    pub cursor: Option<u64>,
+    /// Bearer token used for the WebSocket handshake.
+    pub authorization_token: Option<String>,
+    /// Maximum number of messages buffered for the caller.
+    pub buffer_capacity: usize,
+    /// Delay before reconnecting after a failed connection or disconnect.
+    pub reconnect_delay: Duration,
+}
+
+impl Default for SubscriptionOptions {
+    fn default() -> Self {
+        Self {
+            address: None,
+            pool_id: None,
+            cursor: None,
+            authorization_token: None,
+            buffer_capacity: 64,
+            reconnect_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+/// A typed event delivered by a subscription.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionEvent<T> {
+    pub cursor: u64,
+    pub payload: T,
+}
+
+/// A typed gap frame emitted by the backend.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionGap {
+    pub code: SubscriptionGapCode,
+    pub message: String,
+    #[serde(default)]
+    pub oldest_cursor: Option<u64>,
+    #[serde(default)]
+    pub latest_cursor: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<u64>,
+    #[serde(default)]
+    pub missed_count: Option<u64>,
+}
+
+/// Machine-readable reason for a subscription gap.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SubscriptionGapCode {
+    CursorExpired,
+    CursorAhead,
+    ReplayTruncated,
+    SlowClientLagged,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A message received from a typed subscription.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionMessage<T> {
+    Event(SubscriptionEvent<T>),
+    Gap(SubscriptionGap),
+}
+
+/// A reconnecting, bounded typed WebSocket subscription.
+pub struct Subscription<T> {
+    receiver: mpsc::Receiver<Result<SubscriptionMessage<T>, ClientError>>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl<T> Subscription<T> {
+    /// Cancel the background connection task and close the stream.
+    pub fn close(&mut self) {
+        self.abort_handle.abort();
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+
+impl<T> Drop for Subscription<T> {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
+}
+
+impl<T> Stream for Subscription<T> {
+    type Item = Result<SubscriptionMessage<T>, ClientError>;
+
+    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.receiver).poll_recv(context)
+    }
+}
+
 /// Backend timestamp, represented as Unix seconds or an RFC 3339 string.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -123,6 +242,28 @@ impl PredifiClient {
             http: reqwest::Client::new(),
             base_url,
         })
+    }
+
+    /// Open a reconnecting typed WebSocket subscription.
+    ///
+    /// The stream is bounded by `SubscriptionOptions::buffer_capacity`.
+    /// Dropping or closing the subscription cancels the background task.
+    pub fn subscribe<T>(&self, options: SubscriptionOptions) -> Subscription<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let mut url = self.api_url("ws");
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .expect("validated HTTP base URL accepts a WebSocket scheme");
+
+        let capacity = options.buffer_capacity.max(1);
+        let (sender, receiver) = mpsc::channel(capacity);
+        let task = tokio::spawn(run_subscription(url, options, sender));
+        Subscription {
+            receiver,
+            abort_handle: task.abort_handle(),
+        }
     }
 
     /// Fetch API version lifecycle information.
@@ -496,6 +637,156 @@ impl PredifiClient {
     }
 }
 
+async fn run_subscription<T>(
+    url: Url,
+    options: SubscriptionOptions,
+    sender: mpsc::Sender<Result<SubscriptionMessage<T>, ClientError>>,
+) where
+    T: DeserializeOwned + Send + 'static,
+{
+    let SubscriptionOptions {
+        address,
+        pool_id,
+        cursor,
+        authorization_token,
+        buffer_capacity: _,
+        reconnect_delay,
+    } = options;
+    let mut resume_cursor = cursor;
+    let mut should_resume = cursor.is_some();
+
+    loop {
+        let mut connection_url = url.clone();
+        {
+            let mut query = connection_url.query_pairs_mut();
+            query.clear();
+            if let Some(address) = address.as_deref() {
+                query.append_pair("address", address);
+            }
+            if let Some(pool_id) = pool_id {
+                query.append_pair("pool_id", &pool_id.to_string());
+            }
+            if should_resume {
+                query.append_pair("cursor", &resume_cursor.unwrap_or_default().to_string());
+            }
+        }
+
+        let request = connection_url.as_str().into_client_request();
+        let request = match request {
+            Ok(mut request) => {
+                if let Some(token) = authorization_token.as_deref() {
+                    let value =
+                        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|error| {
+                            ClientError::SubscriptionDecode {
+                                message: error.to_string(),
+                            }
+                        });
+                    match value {
+                        Ok(value) => {
+                            request.headers_mut().insert(AUTHORIZATION, value);
+                            Ok(request)
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(request)
+                }
+            }
+            Err(error) => Err(ClientError::WebSocket(error)),
+        };
+
+        let connection = match request {
+            Ok(request) => connect_async(request).await,
+            Err(error) => {
+                let _ = sender.send(Err(error)).await;
+                return;
+            }
+        };
+
+        match connection {
+            Ok((mut stream, _)) => loop {
+                match stream.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        match decode_subscription_message::<T>(&text) {
+                            Ok(SubscriptionMessage::Event(event)) => {
+                                if resume_cursor.is_some_and(|cursor| event.cursor <= cursor) {
+                                    continue;
+                                }
+                                resume_cursor = Some(event.cursor);
+                                should_resume = true;
+                                if sender
+                                    .send(Ok(SubscriptionMessage::Event(event)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(message) => {
+                                if sender.send(Ok(message)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                if sender.send(Err(error)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if stream.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        let _ = sender.send(Err(ClientError::WebSocket(error))).await;
+                        break;
+                    }
+                }
+            },
+            Err(error) => {
+                if sender
+                    .send(Err(ClientError::WebSocket(error)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        if sender.is_closed() {
+            return;
+        }
+        tokio::time::sleep(reconnect_delay).await;
+    }
+}
+
+fn decode_subscription_message<T>(text: &str) -> Result<SubscriptionMessage<T>, ClientError>
+where
+    T: DeserializeOwned,
+{
+    let value: Value = serde_json::from_str(text)?;
+    if value.get("type").and_then(Value::as_str) == Some("gap") {
+        let gap = serde_json::from_value(value)?;
+        return Ok(SubscriptionMessage::Gap(gap));
+    }
+
+    let cursor = value.get("cursor").and_then(Value::as_u64).ok_or_else(|| {
+        ClientError::SubscriptionDecode {
+            message: "event frame is missing a cursor".to_owned(),
+        }
+    })?;
+    let payload = serde_json::from_value(value)?;
+    Ok(SubscriptionMessage::Event(SubscriptionEvent {
+        cursor,
+        payload,
+    }))
+}
+
 fn parse_api_error(body: &str) -> ApiError {
     let value = match serde_json::from_str::<Value>(body) {
         Ok(value) => value,
@@ -568,6 +859,12 @@ pub enum ClientError {
     /// release artifact.
     #[error("capability registry mismatch: {reason}")]
     CapabilityMismatch { reason: String },
+    /// A WebSocket connection or stream operation failed.
+    #[error("WebSocket error: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    /// A subscription frame did not match the expected wire format.
+    #[error("invalid subscription frame: {message}")]
+    SubscriptionDecode { message: String },
 }
 
 /// Structured API error details.
@@ -989,13 +1286,29 @@ pub struct NotificationQuery {
 mod tests {
     use super::*;
     use axum::{
-        extract::Query,
+        extract::{
+            ws::{Message as AxumMessage, WebSocketUpgrade},
+            Query, State,
+        },
         http::StatusCode,
         response::IntoResponse,
         routing::get,
         Json, Router,
     };
-    use std::net::SocketAddr;
+    use futures_util::StreamExt;
+    use std::{
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct SubscriptionTestEvent {
+        cursor: u64,
+        pool_id: u64,
+    }
 
     async fn prediction_page(
         Query(query): Query<std::collections::HashMap<String, String>>,
@@ -1100,6 +1413,47 @@ mod tests {
         }))
     }
 
+    async fn subscription_ws(
+        ws: WebSocketUpgrade,
+        Query(query): Query<std::collections::HashMap<String, String>>,
+        State(connections): State<Arc<AtomicUsize>>,
+    ) -> impl IntoResponse {
+        let connection = connections.fetch_add(1, Ordering::SeqCst) + 1;
+        ws.on_upgrade(move |mut socket| async move {
+            if connection == 1 {
+                socket
+                    .send(AxumMessage::Text(
+                        r#"{"type":"prediction_placed","cursor":1,"pool_id":7}"#.to_owned(),
+                    ))
+                    .await
+                    .expect("send first event");
+                socket
+                    .send(AxumMessage::Close(None))
+                    .await
+                    .expect("close first connection");
+                return;
+            }
+
+            assert_eq!(query.get("cursor").map(String::as_str), Some("1"));
+            socket
+                .send(AxumMessage::Text(
+                    r#"{"type":"prediction_placed","cursor":1,"pool_id":7}"#.to_owned(),
+                ))
+                .await
+                .expect("send duplicate event");
+            socket
+                .send(AxumMessage::Text(
+                    r#"{"type":"prediction_placed","cursor":2,"pool_id":7}"#.to_owned(),
+                ))
+                .await
+                .expect("send resumed event");
+            socket
+                .send(AxumMessage::Close(None))
+                .await
+                .expect("close resumed connection");
+        })
+    }
+
     async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let app = Router::new()
             .route("/api/v1/markets/8/predictions", get(prediction_page))
@@ -1118,6 +1472,24 @@ mod tests {
             axum::serve(listener, app).await.expect("serve test API");
         });
         (address, task)
+    }
+
+    async fn start_subscription_server(
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/v1/ws", get(subscription_ws))
+            .with_state(connections.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local WebSocket backend");
+        let address = listener.local_addr().expect("local address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve test WebSocket API");
+        });
+        (address, connections, task)
     }
 
     #[tokio::test]
@@ -1199,6 +1571,26 @@ mod tests {
         assert_eq!("YES".parse::<OutcomeId>().unwrap(), OutcomeId::new("yes").unwrap());
     }
 
+    #[test]
+    fn decodes_typed_gap_frames() {
+        let message = decode_subscription_message::<SubscriptionTestEvent>(
+            r#"{"type":"gap","code":"CURSOR_EXPIRED","message":"expired","oldest_cursor":10,"latest_cursor":20}"#,
+        )
+        .expect("gap frame");
+
+        assert_eq!(
+            message,
+            SubscriptionMessage::Gap(SubscriptionGap {
+                code: SubscriptionGapCode::CursorExpired,
+                message: "expired".to_owned(),
+                oldest_cursor: Some(10),
+                latest_cursor: Some(20),
+                next_cursor: None,
+                missed_count: None,
+            })
+        );
+    }
+
     #[tokio::test]
     async fn verifies_matching_capability_registry() {
         let (address, server) = start_server().await;
@@ -1251,6 +1643,55 @@ mod tests {
             client.verify_capabilities(&missing_feature).await,
             Err(ClientError::CapabilityMismatch { .. })
         ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn subscription_reconnects_and_suppresses_duplicates() {
+        let (address, connections, server) = start_subscription_server().await;
+        let client = PredifiClient::new(format!("http://{address}")).expect("client");
+        let mut subscription: Subscription<SubscriptionTestEvent> =
+            client.subscribe(SubscriptionOptions {
+                buffer_capacity: 2,
+                reconnect_delay: Duration::from_millis(10),
+                ..SubscriptionOptions::default()
+            });
+
+        let first = subscription
+            .next()
+            .await
+            .expect("first event")
+            .expect("valid first event");
+        let second = subscription
+            .next()
+            .await
+            .expect("second event")
+            .expect("valid second event");
+
+        assert_eq!(
+            first,
+            SubscriptionMessage::Event(SubscriptionEvent {
+                cursor: 1,
+                payload: SubscriptionTestEvent {
+                    cursor: 1,
+                    pool_id: 7,
+                },
+            })
+        );
+        assert_eq!(
+            second,
+            SubscriptionMessage::Event(SubscriptionEvent {
+                cursor: 2,
+                payload: SubscriptionTestEvent {
+                    cursor: 2,
+                    pool_id: 7,
+                },
+            })
+        );
+        assert!(connections.load(Ordering::SeqCst) >= 2);
+
+        subscription.close();
+        assert!(subscription.next().await.is_none());
         server.abort();
     }
 }
