@@ -258,6 +258,7 @@ jobs:
         run: |
           node --test \
             tests/generate-api-changelog.test.mjs \
+            tests/validate-compatibility-snapshot.test.mjs \
             tests/fuzz-api-boundaries.test.mjs
 
       - name: Offline fuzz self-test
@@ -281,12 +282,26 @@ jobs:
               --out api-changelog.json
           fi
 
+      - name: Write pull request migration notes
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+        run: printf '%s' "$PR_BODY" > pr-body.txt
+
+      - name: Generate API compatibility snapshot
+        run: |
+          node scripts/validate-compatibility-snapshot.mjs \
+            --api-from /tmp/openapi-base.json \
+            --api-to backend/openapi.json \
+            --migration-notes pr-body.txt \
+            --out api-compatibility-snapshot.json
+
       - name: Upload API contract artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: api-contract-artifacts
           path: |
             api-changelog.json
+            api-compatibility-snapshot.json
             fuzz-self-test.json
           if-no-files-found: error
           retention-days: 30

@@ -153,7 +153,28 @@ let pool: Pool = client.get_pool(&pool_id);
 
 ## CI Integration
 
-Add to your CI to verify contract interfaces haven't changed unexpectedly:
+Pull requests that change `contract/**` generate descriptors and compare their
+interface specs with the descriptors attached to the latest release. The
+workflow writes `contract-compatibility-snapshot.json` as a build artifact.
+
+If the contract spec changes, the pull request body must contain a
+`Migration notes:` section. This requirement keeps breaking contract changes
+paired with their upgrade and rollout plan.
+
+For a standalone local check, generate current descriptors and compare them
+with a release-pinned descriptor directory:
+
+```bash
+node scripts/validate-compatibility-snapshot.mjs \
+  --contract-from-dir previous-release-descriptors \
+  --contract-to-dir contract/releases/contract-descriptors \
+  --migration-notes pr-body.txt
+```
+
+The command exits with status 1 when a breaking contract change lacks
+migration notes.
+
+You can also verify a deployed contract against a release descriptor:
 
 ```yaml
 - name: Verify contract descriptor

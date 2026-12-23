@@ -190,6 +190,11 @@ tests, generates a changelog against the pull request's base branch, and
 uploads the JSON as a build artifact. Reviewers can read the artifact without
 regenerating anything locally.
 
+The same job writes an API compatibility snapshot. A breaking change requires
+the pull request body to contain a `Migration notes:` section. The CI check
+fails when that section is absent, so the migration plan remains attached to
+the reviewed change.
+
 To make a changelog a committed artifact, generate it with `--out` and add a
 `--check` step. The generator is deterministic, so the check is stable.
 
