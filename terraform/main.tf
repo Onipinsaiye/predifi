@@ -115,3 +115,11 @@ module "monitoring" {
     module.loadbalancer.alb_dns_name,
   ]
 }
+
+module "cost_budget" {
+  source = "modules/cost-budget"
+
+  name_prefix              = local.name_prefix
+  monthly_budget_limit_usd = var.cost_budget_limit_usd
+  alert_emails             = var.cost_alert_emails
+}

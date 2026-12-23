@@ -1,0 +1,33 @@
+name: PR Preview Environment
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+jobs:
+  preview-plan:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - name: Validate PR preview environment
+        working-directory: terraform/environments/pr-preview
+        run: |
+          terraform init -backend=false
+          terraform validate
+          terraform plan -input=false -var="pr_number=${{ github.event.pull_request.number }}"
+
+  preview-cleanup:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record preview teardown trigger
+        run: echo "Teardown scheduled for pr-${{ github.event.pull_request.number }}"

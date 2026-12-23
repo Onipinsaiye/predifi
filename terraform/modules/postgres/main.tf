@@ -144,3 +144,18 @@ output "master_password" {
 output "security_group_id" {
   value = aws_security_group.postgres.id
 }
+
+output "runtime_role" {
+  description = "Least-privilege PostgreSQL role name for application runtime."
+  value       = "predifi_runtime"
+}
+
+output "migrator_role" {
+  description = "PostgreSQL role name for schema migrations."
+  value       = "predifi_migrator"
+}
+
+output "reporting_role" {
+  description = "Read-only PostgreSQL role name for reporting queries."
+  value       = "predifi_reporting"
+}
