@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { selectNetwork, assertNetwork, isolatedCliEnv } from "./network-profile.mjs";
+import { createSorobanFixture, FIXTURE_INITIAL_STATE } from "./integration-fixture.mjs";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,6 @@ import {
   Address,
   BASE_FEE,
   Contract,
-  Keypair,
   TransactionBuilder,
   nativeToScVal,
   rpc,
@@ -19,8 +19,7 @@ import {
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const networkProfile = selectNetwork(process.env.WALLET_NETWORK ?? "local");
-const { rpcUrl, friendbotUrl, passphrase } = networkProfile;
-const network = `wallet-e2e-${networkProfile.id}`;
+const { rpcUrl, passphrase } = networkProfile;
 
 // Supported browser/device/wallet profiles. Keep in sync with docs/BROWSER_SUPPORT.md.
 // Each profile is exercised by the critical wallet smoke flows: connect, simulate,
@@ -109,7 +108,7 @@ async function ready() {
       const currentNetwork = await rpcProbe("getNetwork");
       if (health.status === "healthy") {
         assertNetwork(networkProfile, currentNetwork);
-        return;
+        return currentNetwork;
       }
     } catch (error) {
       if (error.message?.startsWith("RPC network mismatch")) throw error;
@@ -117,83 +116,6 @@ async function ready() {
     await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
   throw new Error(`${networkProfile.id} Soroban RPC did not become healthy at ${rpcUrl} within 240 seconds`);
-}
-
-function wasm(name) {
-  const path = join(root, "contract", "target", "wasm32v1-none", "release", `${name}.wasm`);
-  if (existsSync(path)) return path;
-  throw new Error(`Built ${name}.wasm was not found at ${path}`);
-}
-
-async function fixture(server, configDir) {
-  const cli = (...args) => command("stellar", ["--config-dir", configDir, ...args]);
-  cli("network", "add", network, "--rpc-url", rpcUrl, "--network-passphrase", passphrase);
-  command("stellar", ["contract", "build"], join(root, "contract"));
-  command("stellar", ["--config-dir", configDir, "keys", "generate", "admin", "--as-secret"], root, true);
-  const admin = cli("keys", "address", "admin");
-  await server.fundAddress(admin, friendbotUrl);
-  const wallet = Keypair.random();
-  await server.fundAddress(wallet.publicKey(), friendbotUrl);
-
-  const base = ["--source", "admin", "--network", network];
-  const deploy = (name) => {
-    const path = wasm(name);
-    console.log(`Deploying ${name} (${statSync(path).size} WASM bytes)`);
-    return cli("contract", "deploy", "--wasm", path, ...base);
-  };
-  const access = deploy("access_control");
-  const core = deploy("predifi_contract");
-  const token = cli("contract", "id", "asset", "--asset", "native", "--network", network);
-  try {
-    await server.getContractInstance(token);
-  } catch {
-    cli("contract", "asset", "deploy", "--asset", "native", ...base);
-  }
-  const invoke = (id, method, ...args) =>
-    cli("contract", "invoke", "--id", id, ...base, "--", method, ...args);
-
-  invoke(access, "init", "--admin", admin);
-  // Settlement (`resolve_pool`) is gated on Operator role (1), distinct from
-  // the Admin role (0) `init` already grants — settlement/claim coverage
-  // below resolves pools as `admin`, so it needs Operator too.
-  invoke(access, "assign_role", "--admin_caller", admin, "--user", admin, "--role", "Operator");
-  invoke(core, "init", "--access_control", access, "--treasury", admin,
-    "--fee_bps", "100", "--resolution_delay", "0", "--min_pool_duration", "0",
-    "--max_predictions_per_user", "0");
-  invoke(core, "add_token_to_whitelist", "--admin", admin, "--token", token);
-  const baseConfig = {
-    start_time: 0,
-    description: "Local wallet signing test",
-    metadata_url: "",
-    min_stake: "1",
-    max_stake: "0",
-    min_total_stake: "1",
-    max_total_stake: "0",
-    initial_liquidity: "0",
-    required_resolutions: 1,
-    private: false,
-    whitelist_key: null,
-    outcome_descriptions: ["Yes", "No"],
-  };
-
-  /**
-   * Create a pool ending `secondsFromNow` after the current ledger close
-   * time (so it can be deliberately aged into an eligible-for-resolution or
-   * overdue-for-cancellation state later in the test).
-   */
-  const createPool = async (secondsFromNow, configOverrides = {}) => {
-    const ledgerTime = Number((await server.getLatestLedger()).closeTime);
-    assert.ok(Number.isSafeInteger(ledgerTime), "RPC returned an invalid ledger close time");
-    const config = { ...baseConfig, ...configOverrides };
-    const id = Number(JSON.parse(invoke(core, "create_pool", "--creator", admin,
-      "--end_time", String(ledgerTime + secondsFromNow), "--token", token,
-      "--options_count", "2", "--category", "Tech", "--config", JSON.stringify(config))));
-    return { id, endTime: ledgerTime + secondsFromNow };
-  };
-
-  const settlementPool = await createPool(3_600);
-  assert.equal(settlementPool.id, 0, "Fresh contract should start at pool 0");
-  return { core, admin, token, wallet, invoke, createPool, poolId: settlementPool.id };
 }
 
 /** Poll the local ledger until its close time passes `targetTime`. */
@@ -267,9 +189,18 @@ for (const profile of activeProfiles) {
         command("docker", ["compose", "-f", "docker-compose.yml", "-f", "e2e/wallet/compose.yml", "up", "-d", "stellar"]);
       }
       const server = new rpc.Server(rpcUrl, { allowHttp: networkProfile.allowHttp });
-      await ready();
+      const reportedNetwork = await ready();
       console.log(`[${profile.id}] ${networkProfile.id} Soroban protocol ${(await server.getLatestLedger()).protocolVersion}`);
-      const { core, admin, wallet, invoke, createPool, poolId } = await fixture(server, configDir);
+      const {
+        core, admin, wallet, invoke, createPool, poolId, artifactDigests,
+      } = await createSorobanFixture({
+        server,
+        configDir,
+        command,
+        networkId: networkProfile.id,
+        reportedNetwork,
+      });
+      console.log(`[${profile.id}] Fixture artifacts: access ${artifactDigests.access}, core ${artifactDigests.core}`);
       let submissions = 0;
       const submit = async (signed) => {
         submissions++;
@@ -288,7 +219,7 @@ for (const profile of activeProfiles) {
         return submit(signed);
       };
       const before = await stakes(server, passphrase, core, wallet, poolId);
-      assert.deepEqual(before, [0n, 0n]);
+      assert.deepEqual(before, FIXTURE_INITIAL_STATE.outcomeStakes);
 
       await t.test("connect: wallet rejection prevents submission and state change", async () => {
         const rejected = Object.assign(new Error("User rejected signing"), { code: "USER_REJECTED" });

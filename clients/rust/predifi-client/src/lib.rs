@@ -91,7 +91,7 @@ pub struct PredifiClient {
 }
 
 /// Backend timestamp, represented as Unix seconds or an RFC 3339 string.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ApiTimestamp {
     UnixSeconds(i64),
@@ -154,6 +154,20 @@ impl PredifiClient {
     /// Fetch a market and its outcome odds.
     pub async fn get_pool(&self, pool_id: i64) -> Result<PoolWithOdds, ClientError> {
         self.get(self.api_url(&format!("pools/{pool_id}")), &()).await
+    }
+
+    /// Fetch a deterministic, read-only quote for a market.
+    pub async fn pool_quote(
+        &self,
+        pool_id: i64,
+        amount: i64,
+        outcome: u32,
+    ) -> Result<PoolQuote, ClientError> {
+        let mut url = self.api_url(&format!("pools/{pool_id}/quote"));
+        url.query_pairs_mut()
+            .append_pair("amount", &amount.to_string())
+            .append_pair("outcome", &outcome.to_string());
+        self.get_url(url).await
     }
 
     /// Fetch a market and its outcome odds, addressing outcomes by stable id.
@@ -648,7 +662,7 @@ pub struct PoolQuery {
 }
 
 /// One market summary.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pool {
     pub pool_id: i64,
     pub name: String,
@@ -664,7 +678,7 @@ pub struct Pool {
 }
 
 /// A page of market summaries.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PoolList {
     pub pools: Vec<Pool>,
     pub total: i64,
@@ -676,7 +690,7 @@ pub struct PoolList {
 }
 
 /// Stake and implied odds for one outcome.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutcomeOdds {
     pub outcome: i32,
     /// Stable semantic identifier for the outcome, when published by the API.
@@ -784,11 +798,24 @@ impl CapabilityRegistry {
 }
 
 /// Full market details with outcome odds.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PoolWithOdds {
     #[serde(flatten)]
     pub pool: Pool,
     pub odds: Vec<OutcomeOdds>,
+}
+
+/// Read-only quote for a market.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PoolQuote {
+    pub pool_id: i64,
+    pub outcome: u32,
+    pub outcome_id: String,
+    pub input_units: i64,
+    pub output_estimate: i64,
+    pub price_impact_bps: u32,
+    pub fee: i64,
+    pub quote_timestamp: i64,
 }
 
 /// Optional protocol statistics filters.
@@ -909,7 +936,7 @@ pub struct UserPredictions {
 }
 
 /// A prediction in a market's cursor-paginated result.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MarketPrediction {
     pub id: i64,
     pub pool_id: i64,
@@ -922,7 +949,7 @@ pub struct MarketPrediction {
 }
 
 /// Cursor-paginated market prediction page.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MarketPredictionsPage {
     pub market_id: i64,
     pub predictions: Vec<MarketPrediction>,
