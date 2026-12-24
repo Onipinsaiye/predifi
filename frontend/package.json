@@ -28,7 +28,7 @@
     "next": "15.1.9",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-intl": "12.2.3",
+    "react-intl": "13.0.0",
     "react-is": "^19.2.7",
     "recharts": "^3.7.0",
     "swr": "^2.4.1",
